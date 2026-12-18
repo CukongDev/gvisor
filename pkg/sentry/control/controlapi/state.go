@@ -25,6 +25,13 @@ import (
 // binary.
 const DefaultSaveRestoreExecTimeout = 10 * time.Minute
 
+// PrecopyOpts selects the final cut of a leased pre-copy session.
+type PrecopyOpts struct {
+	SessionID uint64
+	CutLimit  uint64
+	Deadline  time.Time
+}
+
 // SaveOpts contains the options of a checkpoint.
 type SaveOpts struct {
 	// Key is used to enable state integrity check.
@@ -42,12 +49,16 @@ type SaveOpts struct {
 	// metadata file is provided.
 	HavePagesFile bool `json:"have_pages_file"`
 
+	// Precopy requires local, uncompressed checkpoint files.
+	Precopy *PrecopyOpts `json:"precopy,omitempty"`
+
 	// FilePayload contains the following:
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file (if HavePagesFile is true).
 	// 3. optional checkpoint pages file (if HavePagesFile is true).
 	// 4. 4 files (manifest, multi-tar, pages metadata, pages) per bundle in
 	//    SplitFSCheckpointPaths, in bundle order.
+	// 5. staging file and page plan if Precopy is non-nil.
 	urpc.FilePayload
 
 	// Resume indicates if the sandbox process should continue running

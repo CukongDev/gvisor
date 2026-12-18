@@ -46,6 +46,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/socket/hostinet"
 	"gvisor.dev/gvisor/pkg/sentry/state"
+	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
@@ -932,6 +933,16 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 			return err
 		}
 		return fmt.Errorf("previous resume failed: %w", err)
+	}
+
+	mf := l.k.MemoryFile()
+	if pc, ok := saveOpts.PagesFile.(*stateio.PrecopyWriter); ok {
+		if err := mf.BeginWriteTrackingCut(pc.SessionID()); err != nil {
+			return fmt.Errorf("starting pre-copy cut: %w", err)
+		}
+		defer mf.StopWriteTracking(pc.SessionID())
+	} else if mf.TrackingWrites() {
+		return fmt.Errorf("pre-copy already in progress: %w", linuxerr.EBUSY)
 	}
 
 	hostFS, err := l.hostFSAccessForSave()

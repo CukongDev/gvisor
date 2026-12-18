@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
+	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -80,6 +81,18 @@ func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
 }
 
 func setSaveOpts(o *controlapi.SaveOpts, saveOpts *state.SaveOpts) error {
+	if pc := o.Precopy; pc != nil {
+		if o.Metadata == nil {
+			return fmt.Errorf("pre-copy requires checkpoint metadata")
+		}
+		level, err := statefile.CompressionLevelFromMetadata(o.Metadata)
+		if o.UseCheckpointGofer || !o.HavePagesFile || err != nil || level != statefile.CompressionLevelNone {
+			return fmt.Errorf("pre-copy requires local uncompressed checkpoint files")
+		}
+		if pc.SessionID == 0 || !time.Now().Before(pc.Deadline) {
+			return fmt.Errorf("invalid or expired pre-copy session")
+		}
+	}
 	// TODO(b/541219576): Support checkpoint gofer with split checkpoint.
 	if len(o.SplitFSCheckpointPaths) > 0 && o.UseCheckpointGofer {
 		return fmt.Errorf("split filesystem checkpoint is not supported with checkpoint gofer")
@@ -99,6 +112,9 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 	// Each filesystem checkpoint bundle comprises 4 files:
 	// manifest, multi-tar archive, pages metadata, and pages file.
 	wantFiles += 4 * len(o.SplitFSCheckpointPaths)
+	if o.Precopy != nil {
+		wantFiles += 2
+	}
 	if gotFiles := len(o.Files); gotFiles != wantFiles {
 		return fmt.Errorf("got %d files, wanted %d", gotFiles, wantFiles)
 	}
@@ -126,7 +142,20 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 		if err != nil {
 			return err
 		}
-		saveOpts.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
+		pages := stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
+		saveOpts.PagesFile = pages
+		if pc := o.Precopy; pc != nil {
+			stage, err := o.ReleaseFD(wantFiles - 2)
+			if err != nil {
+				return err
+			}
+			plan, err := o.ReleaseFD(wantFiles - 1)
+			if err != nil {
+				_ = stage.Close()
+				return err
+			}
+			saveOpts.PagesFile = stateio.NewPrecopyWriter(pages, stage, plan, pc.SessionID, pc.CutLimit, pc.Deadline)
+		}
 	}
 
 	if len(o.SplitFSCheckpointPaths) > 0 {

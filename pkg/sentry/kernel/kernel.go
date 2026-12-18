@@ -889,14 +889,20 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		mfSaveWg  sync.WaitGroup
 		mfSaveErr error
 	)
-	if parallelMFSave {
-		// Parallelize MemoryFile save and kernel save. Both are independent.
+	// Parallelize MemoryFile save and kernel save. During pre-copy, the
+	// final collection includes packet rings. Start it only once
+	// deliveries are paused and join it before they resume.
+	_, precopy := pagesFile.(*stateio.PrecopyWriter)
+	startMemorySave := func() {
 		mfSaveWg.Add(1)
 		go func() {
 			defer mfSaveWg.Done()
 			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume) // transfers ownership
 		}()
 		pagesCleanup.Release()
+	}
+	if parallelMFSave && !precopy {
+		startMemorySave()
 		// Defer a Wait() so we wait for k.saveMemoryFiles() to complete even if we
 		// error out without reaching the other Wait() below.
 		defer mfSaveWg.Wait()
@@ -924,6 +930,16 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		k.rootNetworkNamespace.Stack().Pause()
 		defer k.rootNetworkNamespace.Stack().Resume()
 		log.Infof("Pausing root network namespace took [%s].", time.Since(netstackPauseStart))
+	}
+
+	if precopy {
+		// Pausing the root network namespace doesn't stop all link
+		// endpoints or deliveries in other namespaces. Keep packet
+		// ring metadata and the corresponding frames consistent.
+		k.mf.PauseAsyncWrites()
+		defer k.mf.ResumeAsyncWrites()
+		startMemorySave()
+		defer mfSaveWg.Wait()
 	}
 
 	// Save the kernel state.
@@ -1009,6 +1025,15 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	)
 	defer asyncPageSaveCleanup.Clean()
 	if pagesFile != nil {
+		if pc, ok := pagesFile.(*stateio.PrecopyWriter); ok {
+			if err := pc.Bind(k.mf.FD(), func() ([]memmap.FileRange, error) {
+				return k.finalWrites(pc.SessionID())
+			}); err != nil {
+				_ = pagesFile.Close()
+				return fmt.Errorf("identifying application memory file: %w", err)
+			}
+			mfOpts.SkipZeroScan = true
+		}
 		asyncPageSaveWg.Add(1)
 		apfs, err := pgalloc.StartAsyncPagesFileSave(pagesFile, func(err error) {
 			defer asyncPageSaveWg.Done()
@@ -1030,6 +1055,7 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	// appMFExcludeCommittedZeroPages is expected to reflect application memory
 	// usage behavior, but not necessarily usage of private MemoryFiles.
 	mfOpts.ExcludeCommittedZeroPages = false
+	mfOpts.SkipZeroScan = false
 	if err := savePrivateMFs(ctx, pmw, mfsToSave, &mfOpts); err != nil {
 		return err
 	}
@@ -1050,6 +1076,14 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	}
 	log.Infof("Memory files save took [%s].", time.Since(memoryStart))
 	return nil
+}
+
+// finalWrites collects the ranges to stage with tasks and time stopped.
+func (k *Kernel) finalWrites(id uint64) ([]memmap.FileRange, error) {
+	// The VDSO page's sequence counter must match the saved timekeeper.
+	// Always include the page even when its updater has been idle.
+	k.mf.MarkWritten(k.vdsoParams.fr)
+	return k.mf.FinalWrites(id)
 }
 
 // armSeccompRestartSyscallBypasses arms Task.bypassSeccompRestartSyscall for

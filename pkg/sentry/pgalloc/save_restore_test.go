@@ -121,7 +121,7 @@ func TestHostFileDataSeeker(t *testing.T) {
 		{off: page(13), want: memmap.FileRange{f.TotalSize(), f.TotalSize()}},
 		{off: page(15), want: memmap.FileRange{f.TotalSize(), f.TotalSize()}},
 	} {
-		got, err := d.dataAtOrAfter(call.off)
+		got, err := d.dataAtOrAfter(call.off, 0)
 		if err != nil || got != call.want {
 			t.Errorf("dataAtOrAfter(%#x): got (%v, %v), want (%v, nil)", call.off, got, err, call.want)
 		}
@@ -271,7 +271,7 @@ func TestSaveToPreservesContents(t *testing.T) {
 	}
 }
 
-func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byte) {
+func saveTestPageFiles(t *testing.T, f *MemoryFile, opts SaveOpts) ([]byte, []byte) {
 	t.Helper()
 	var metadata bytes.Buffer
 	var pages bytes.Buffer
@@ -283,10 +283,8 @@ func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byt
 	if err != nil {
 		t.Fatalf("StartAsyncPagesFileSave: %v", err)
 	}
-	saveErr := f.SaveTo(context.Background(), &metadata, &SaveOpts{
-		ExcludeCommittedZeroPages: exclude,
-		PagesFile:                 apfs,
-	})
+	opts.PagesFile = apfs
+	saveErr := f.SaveTo(context.Background(), &metadata, &opts)
 	apfs.MemoryFilesDone()
 	asyncErr := <-saveDone
 	if saveErr != nil {
@@ -299,6 +297,38 @@ func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byt
 		t.Fatalf("pages file length is %d, want %d", got, want)
 	}
 	return metadata.Bytes(), pages.Bytes()
+}
+
+func TestHostFileDataSeekerLimit(t *testing.T) {
+	f := newSaveTestMemoryFile(t, "", false)
+	fr := allocateSaveTestPages(t, f)
+	pwritePage(t, f, fr, 2, 1)
+	d := f.newHostFileDataSeeker()
+	limit := fr.Start + 2*uint64(hostarch.PageSize)
+	if got, err := d.dataAtOrAfter(fr.Start, limit); err != nil || got != (memmap.FileRange{limit, limit}) {
+		t.Fatalf("hole before limit: got %v, %v", got, err)
+	}
+	if got, err := d.dataAtOrAfter(limit, fr.End); err != nil || got != (memmap.FileRange{limit, limit + uint64(hostarch.PageSize)}) {
+		t.Fatalf("data at previous limit: got %v, %v", got, err)
+	}
+}
+
+func TestSaveWithoutZeroScan(t *testing.T) {
+	f := newSaveTestMemoryFile(t, "", false)
+	fr := allocateSaveTestPages(t, f)
+	writeMappedPage(f, fr, 2, 1)
+	saveTestPageFiles(t, f, SaveOpts{})
+	// Page 2 is known committed, page 9 is newly committed, and
+	// page 13 contains non-zero data. The rest are holes.
+	writeMappedPage(f, fr, 2, 0)
+	writeMappedPage(f, fr, 9, 0)
+	writeMappedPage(f, fr, 13, 2)
+	_, pages := saveTestPageFiles(t, f, SaveOpts{SkipZeroScan: true, ExcludeCommittedZeroPages: true})
+	want := make([]byte, 3*hostarch.PageSize)
+	want[2*hostarch.PageSize+17] = 2
+	if !bytes.Equal(pages, want) {
+		t.Fatalf("got %d bytes, want two zero pages followed by the nonzero page", len(pages))
+	}
 }
 
 func TestAsyncSaveToPreservesContents(t *testing.T) {
@@ -322,12 +352,12 @@ func TestAsyncSaveToPreservesContents(t *testing.T) {
 			pwritePage(t, f, fr, 2, 1)
 			pwritePage(t, f, fr, 13, 2)
 
-			saveTestPageFiles(t, f, false)
+			saveTestPageFiles(t, f, SaveOpts{})
 			pwritePage(t, f, fr, 9, 0)
 			pwritePage(t, f, fr, 13, 0)
 			want := make([]byte, fr.Length())
 			want[2*hostarch.PageSize+17] = 1
-			metadata, pages := saveTestPageFiles(t, f, tc.exclude)
+			metadata, pages := saveTestPageFiles(t, f, SaveOpts{ExcludeCommittedZeroPages: tc.exclude})
 			if got := f.knownCommittedBytes; got != tc.wantCommitted {
 				t.Errorf("knownCommittedBytes: got %d, want %d", got, tc.wantCommitted)
 			}
@@ -539,7 +569,7 @@ func TestAsyncLoadShortRead(t *testing.T) {
 	for i := range 3 {
 		pwritePage(t, src, fr, i, 1)
 	}
-	meta, pages := saveTestPageFiles(t, src, false)
+	meta, pages := saveTestPageFiles(t, src, SaveOpts{})
 	reader := &shortPageBatch{AsyncReader: stateio.NewIOReader(bytes.NewReader(pages[:2*page+1]), page, 1, 3)}
 	done := make(chan error, 1)
 	loader, err := StartAsyncPagesFileLoad(reader, func(err error) { done <- err }, nil, AsyncPagesFileLoadOpts{})
@@ -588,7 +618,7 @@ func TestSharedBytesDiscountsAsyncLoadTempRef(t *testing.T) {
 	// background restore reads with temporary references.
 	pwritePage(t, src, fr, 1, 1)
 	pwritePage(t, src, fr, 2, 2)
-	meta, pages := saveTestPageFiles(t, src, false)
+	meta, pages := saveTestPageFiles(t, src, SaveOpts{})
 
 	dst := newSaveTestMemoryFile(t, "", false)
 	reader := &blockingPageReader{

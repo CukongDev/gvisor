@@ -60,3 +60,25 @@ func TestTrackedKernelWrites(t *testing.T) {
 	}
 	check("VDSO sequence mismatch")
 }
+
+func TestFinalWritesIncludesIdleVDSO(t *testing.T) {
+	mf := pgalloc.MemoryFileFromContext(contexttest.Context(t))
+	fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	k := Kernel{mf: mf, vdsoParams: NewVDSOParamPage(mf, fr)}
+	id, _, err := mf.StartWriteTracking(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.StopWriteTracking(id)
+	if err := mf.BeginWriteTrackingCut(id); err != nil {
+		t.Fatal(err)
+	}
+	got, err := k.finalWrites(id)
+	if err != nil || len(got) != 1 || !got[0].IsSupersetOf(fr) {
+		t.Fatalf("final writes = %v, %v, want coverage of %v", got, err, fr)
+	}
+}

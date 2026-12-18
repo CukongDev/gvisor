@@ -76,6 +76,7 @@ go_library(
         "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/sentry/watchdog",
+        "//pkg/state/statefile",
         "//pkg/sync",
         "//pkg/tcpip/link/sniffer",
         "//pkg/timing",

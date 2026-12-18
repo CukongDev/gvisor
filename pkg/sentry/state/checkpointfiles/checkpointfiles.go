@@ -56,3 +56,21 @@ func PrefixFileName(prefix, name string) string {
 	}
 	return prefix + "_" + name
 }
+
+// PrecopyPlan is the header of the temporary page plan. It is followed by
+// Count PrecopyRange records, all encoded in little endian. Neither the
+// header nor the records are part of the checkpoint.
+type PrecopyPlan struct {
+	SessionID    uint64
+	ImageBytes   uint64
+	PrivateBytes uint64
+	FinalBytes   uint64
+	Count        uint64
+}
+
+// PrecopyRange describes a run of application pages to pack after resume.
+type PrecopyRange struct {
+	ImageOffset uint64
+	FileOffset  uint64
+	Length      uint64
+}

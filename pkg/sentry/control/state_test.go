@@ -117,3 +117,47 @@ func TestSaveGraphEngineOverride(t *testing.T) {
 		})
 	}
 }
+
+func TestPrecopySaveOpts(t *testing.T) {
+	opts := &controlapi.SaveOpts{
+		Precopy:       &controlapi.PrecopyOpts{SessionID: 1, Deadline: time.Now().Add(time.Minute)},
+		HavePagesFile: true,
+		Metadata:      statefile.CompressionLevelNone.ToMetadata(),
+	}
+	defer opts.FilePayload.Close()
+	for range 5 {
+		f, err := os.CreateTemp(t.TempDir(), "checkpoint")
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.Files = append(opts.Files, f)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*controlapi.SaveOpts)
+	}{
+		{"no metadata", func(o *controlapi.SaveOpts) { o.Metadata = nil }},
+		{"no pages file", func(o *controlapi.SaveOpts) { o.HavePagesFile = false }},
+		{"no plan", func(o *controlapi.SaveOpts) { o.Files = o.Files[:4] }},
+		{"compression", func(o *controlapi.SaveOpts) { o.Metadata = statefile.CompressionLevelFlateBestSpeed.ToMetadata() }},
+		{"checkpoint gofer", func(o *controlapi.SaveOpts) { o.UseCheckpointGofer = true }},
+		{"expired", func(o *controlapi.SaveOpts) { o.Precopy = &controlapi.PrecopyOpts{SessionID: 1} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := *opts
+			tc.change(&bad)
+			if got, err := ConvertToStateSaveOpts(&bad); err == nil {
+				got.Close()
+				t.Error("accepted invalid pre-copy options")
+			}
+		})
+	}
+	got, err := ConvertToStateSaveOpts(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Close()
+	if !got.PagesFile.NeedRegisterSourceFD() {
+		t.Error("pre-copy writer does not register source FDs")
+	}
+}

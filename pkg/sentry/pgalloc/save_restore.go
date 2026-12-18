@@ -180,6 +180,11 @@ type SaveOpts struct {
 	// size, if the application has many committed zero pages.
 	ExcludeCommittedZeroPages bool
 
+	// SkipZeroScan keeps all known committed pages and all data extents
+	// reported by SEEK_DATA. It requires PagesFile and takes precedence
+	// over ExcludeCommittedZeroPages.
+	SkipZeroScan bool
+
 	// If ExitAfterSaving is true, the sentry exits soon after SaveTo()
 	// returns, so SaveTo() may leave zero pages that are already committed on
 	// the host in place rather than decommit them.
@@ -379,6 +384,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	}
 
 	dataSeeker := f.newHostFileDataSeeker()
+	if opts.SkipZeroScan && (dataSeeker == nil || opts.PagesFile == nil) {
+		return fmt.Errorf("saving without a zero page scan requires a pages file and reliable SEEK_DATA")
+	}
 	// With dataSeeker, every page scanned below is already committed on the
 	// host, so keeping committed zero pages in place does not raise memory
 	// usage.
@@ -447,8 +455,14 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			scanRange(fr, false /* wasCommitted */)
 			return nil
 		}
+		var limit uint64
+		if opts.SkipZeroScan {
+			// A hole may precede a large known-committed range.
+			// Avoid searching for the end of that range during the cut.
+			limit = fr.End
+		}
 		for fr.Length() != 0 {
-			data, err := dataSeeker.dataAtOrAfter(fr.Start)
+			data, err := dataSeeker.dataAtOrAfter(fr.Start, limit)
 			if err != nil {
 				return err
 			}
@@ -459,7 +473,14 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 				maseg = updateAddRange(maseg, hole, false /* wasCommitted */, false /* nowCommitted */)
 			}
 			dataFR := memmap.FileRange{hole.End, min(data.End, fr.End)}
-			scanRange(dataFR, false /* wasCommitted */)
+			if opts.SkipZeroScan {
+				if dataFR.Length() != 0 {
+					newCommittedBytes += dataFR.Length()
+					maseg = updateAddRange(maseg, dataFR, false /* wasCommitted */, true /* nowCommitted */)
+				}
+			} else {
+				scanRange(dataFR, false /* wasCommitted */)
+			}
 			fr.Start = dataFR.End
 		}
 		return nil
@@ -483,7 +504,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		switch {
 		case scanErr != nil:
 			// Keep resetting commitSeq above; the save fails below.
-		case wasCommitted && !opts.ExcludeCommittedZeroPages:
+		case wasCommitted && (!opts.ExcludeCommittedZeroPages || opts.SkipZeroScan):
 			alreadyCommittedBytes += fr.Length()
 			maseg = updateAddRange(maseg, fr, true /* wasCommitted */, true /* nowCommitted */)
 		case wasCommitted:
@@ -621,10 +642,12 @@ func (f *MemoryFile) seekDataReportsDirtyPages() bool {
 }
 
 // dataAtOrAfter returns the first page-aligned data range at or after off, or
-// an empty range at the end of the file if there is none.
+// an empty range at the search limit or end of the file if there is none.
+// A nonzero limit skips the search for the end of data extents that start
+// at or beyond the limit.
 //
 // Preconditions: off must be >= the off passed to any previous call.
-func (d *hostFileDataSeeker) dataAtOrAfter(off uint64) (memmap.FileRange, error) {
+func (d *hostFileDataSeeker) dataAtOrAfter(off, limit uint64) (memmap.FileRange, error) {
 	if d.cur.End <= off {
 		data, err := unix.Seek(d.fd, int64(off), unix.SEEK_DATA)
 		if err == unix.ENXIO {
@@ -633,6 +656,9 @@ func (d *hostFileDataSeeker) dataAtOrAfter(off uint64) (memmap.FileRange, error)
 		}
 		if err != nil {
 			return memmap.FileRange{}, fmt.Errorf("SEEK_DATA from %#x: %w", off, err)
+		}
+		if limit != 0 && data >= int64(limit) {
+			return memmap.FileRange{limit, limit}, nil
 		}
 		hole, err := unix.Seek(d.fd, data, unix.SEEK_HOLE)
 		if err != nil {
