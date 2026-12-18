@@ -100,6 +100,42 @@ const ContMgrDestroySubcontainer = "containerManager.DestroySubcontainer"
 // ContMgrExecuteAsync executes a command in a container.
 const ContMgrExecuteAsync = "containerManager.ExecuteAsync"
 
+// Pre-copy checkpoint RPCs.
+const (
+	ContMgrStartPrecopy   = "containerManager.StartPrecopy"
+	ContMgrCollectPrecopy = "containerManager.CollectPrecopy"
+	ContMgrStopPrecopy    = "containerManager.StopPrecopy"
+)
+
+// PrecopyCollectArgs selects an operation on a live write log. By default
+// it collects the log and rearms all application mappings.
+type PrecopyCollectArgs struct {
+	SessionID uint64
+	RenewOnly bool
+	// ProtectThrough advances the initial protection to this exclusive
+	// file offset without collecting the log.
+	ProtectThrough uint64
+}
+
+// PrecopyRange is a half-open byte range in the application memory file.
+type PrecopyRange struct {
+	Start uint64
+	End   uint64
+}
+
+// PrecopySnapshot contains the allocated ranges at start and modified ranges
+// thereafter. Written includes the windows of decommitted pages, since they
+// can be reused before the driver reads them.
+type PrecopySnapshot struct {
+	SessionID uint64
+	Size      uint64
+	Written   []PrecopyRange
+	Freed     []PrecopyRange
+
+	// Only StartPrecopy returns a file, the application memory file.
+	urpc.FilePayload
+}
+
 // ContMgrCheckpoint checkpoints a container.
 const ContMgrCheckpoint = "containerManager.Checkpoint"
 

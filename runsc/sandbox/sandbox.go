@@ -2283,6 +2283,9 @@ func (s *Sandbox) SignalProcessGroup(cid string, pgid int32, sig unix.Signal) er
 
 // CheckpointOpts contains the options for checkpointing a sandbox.
 type CheckpointOpts struct {
+	// Precopy, when non-nil, stages application pages before the cut.
+	Precopy *PrecopyOpts
+
 	Compression               statefile.CompressionLevel
 	Resume                    bool
 	Direct                    bool
@@ -2349,14 +2352,23 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 	}
 	defer opt.FilePayload.Close()
+	if opts.Precopy != nil {
+		return s.precopyCheckpoint(conf, cid, imagePath, opts, &opt)
+	}
 	if err := s.setCheckpointOptsFiles(conf, imagePath, opts, bundles, &opt); err != nil {
 		return err
 	}
 
+	return s.checkpointRPC(cid, imagePath, opts, &opt, s.call)
+}
+
+// checkpointRPC runs the paused part of the checkpoint under the lifecycle
+// CPU limit. The application runs under its own limit between collections.
+func (s *Sandbox) checkpointRPC(cid, imagePath string, opts CheckpointOpts, opt *controlapi.SaveOpts, call func(string, any, any) error) error {
 	if err := s.switchCPULimit(cpuPhaseApp, cpuPhaseLifecycle); err != nil {
 		log.Warningf("PERF: [Lifecycle CPU] Checkpoint will run under the application CPU limit: %v. This slows down gVisor checkpointing speed.", err)
 	}
-	if err := s.call(sentryapi.ContMgrCheckpoint, &opt, nil); err != nil {
+	if err := call(sentryapi.ContMgrCheckpoint, opt, nil); err != nil {
 		// The application may still be running.
 		if err := s.applyAppCPULimit(cpuPhaseLifecycle); err != nil {
 			log.Warningf("[Lifecycle CPU] Cannot restore the application CPU limit after failed checkpoint: %v", err)
@@ -2368,7 +2380,9 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		return fmt.Errorf("checkpointing container %q: %w", cid, err)
 	}
-	s.Checkpointed = true
+	if opt.Precopy == nil {
+		s.Checkpointed = true
+	}
 	if opts.Resume {
 		return s.applyAppCPULimit(cpuPhaseLifecycle)
 	}

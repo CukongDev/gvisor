@@ -18,16 +18,18 @@ To checkpoint the container, the `--image-path` flag must be provided. This is
 the directory path within which the checkpoint related files will be created.
 All necessary directories will be created if they do not yet exist.
 
-> Note: Two checkpoints cannot be saved to the same directory; every image-path
-> provided must be unique.
+Use a new directory for each ordinary checkpoint. With `--precopy`, the
+command can also replace a complete local checkpoint with the same file
+layout. Give the command exclusive use of the image directory and its
+`.precopy` sibling until it exits.
 
 ```bash
 runsc checkpoint --image-path=<path> <container id>
 ```
 
 There is also an optional `--leave-running` flag that allows the container to
-continue to run after the checkpoint has been made. (By default, containers stop
-their processes after committing a checkpoint.)
+continue to run after the checkpoint has been made. By default, checkpointing
+stops the container's processes.
 
 > Note: All top-level runsc flags needed when calling run must be provided to
 > checkpoint if `--leave-running` is used.
@@ -75,6 +77,33 @@ applications that have large, zero-filled memory regions (like LLMs), thereby
 speeding up restore. However, it may increase checkpoint duration, as it
 requires scanning all committed pages to determine if they are zero-filled. Pass
 `--exclude-committed-zero-pages=false` to skip the scan.
+
+With `--precopy`, the application memory file always skips the scan and
+keeps committed zero pages. This can increase image size and memory use
+after restore.
+
+### Pre-copy
+
+On systrap, `runsc checkpoint --precopy --leave-running` stages application
+pages while the sandbox runs. It requires local storage,
+`--compression=none` and either `--network=sandbox` or `--network=none`.
+It does not support GPU or TPU proxies.
+The sandbox pauses to save the remaining changes,
+kernel state, private memory files and filesystem checkpoints. If the
+application writes too quickly, the command can fail to converge.
+If runsc changes the CPU limit for lifecycle operations, wait for the
+checkpoint command to finish before updating the limit or replacing
+the sandbox cgroup.
+
+The command packs and publishes the image after the sandbox checkpoint.
+The results of `runsc wait --checkpoint`, `runsc wait --fscheckpoint` and
+`/proc/gvisor/checkpoint` describe the sandbox operation. Wait for the
+checkpoint command to exit successfully before reading or uploading the
+new image.
+
+Without `--leave-running`, the source can terminate even if the paused save
+fails. On success it stops before the command packs and publishes the image.
+A late failure can leave you with no new checkpoint and no running source.
 
 ### Direct I/O
 
@@ -345,6 +374,8 @@ following protocol:
 
 After the result is determined, reads always return the same value. To wait for
 a *subsequent* checkpoint, the file must be opened again.
+
+With [pre-copy](#pre-copy), `resume` can precede publication of the image.
 
 The `resume` vs. `restore` distinction lets a workload tell whether it is the
 original (post-checkpoint) process or the restored copy, which is handy for

@@ -65,10 +65,10 @@ func (*Wait) Usage() string {
 func (wt *Wait) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&wt.rootPID, "rootpid", unsetPID, "select a PID in the sandbox root PID namespace to wait on instead of the container's root process")
 	f.IntVar(&wt.pid, "pid", unsetPID, "select a PID in the container's PID namespace to wait on instead of the container's root process")
-	f.BoolVar(&wt.checkpoint, "checkpoint", false, "wait for the next checkpoint to complete")
+	f.BoolVar(&wt.checkpoint, "checkpoint", false, "wait for the next sandbox checkpoint (pre-copy image publication can finish later)")
 	f.BoolVar(&wt.resume, "resume", false /* value */, "wait for the latest checkpoint resume to complete (for paused checkpoints, runsc resume runs and reports deferred work)")
 	f.BoolVar(&wt.restore, "restore", false, "wait for the restore to complete")
-	f.BoolVar(&wt.fsCheckpoint, "fscheckpoint", false, "wait for the next filesystem checkpoint to complete")
+	f.BoolVar(&wt.fsCheckpoint, "fscheckpoint", false, "wait for the next sandbox filesystem checkpoint (pre-copy image publication can finish later)")
 	f.BoolVar(&wt.fsRestore, "fsrestore", false, "wait for the filesystem restore to complete")
 }
 

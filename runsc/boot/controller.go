@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/log"
@@ -50,6 +51,7 @@ import (
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/procfs"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/runsc/starttime"
 	"gvisor.dev/gvisor/runsc/version"
@@ -342,6 +344,118 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
 		return err
 	}
 	*pid = int32(tgid)
+	return nil
+}
+
+// precopyMemoryFile rejects background restore without waiting for pages.
+// The loader can replace its kernel until the sandbox is started or restored.
+//
+// +checklocksexclude:cm.l.mu
+func (cm *containerManager) precopyMemoryFile() (*pgalloc.MemoryFile, error) {
+	l := cm.l
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.state != started && l.state != restored || l.resumeDisabled {
+		return nil, fmt.Errorf("sandbox state %s does not permit pre-copy: %w", l.state, linuxerr.EBUSY)
+	}
+	return l.k.MemoryFile(), nil
+}
+
+// StartPrecopy starts a leased write log and returns the application memory
+// file and the ranges that must be staged before incremental collections.
+func (cm *containerManager) StartPrecopy(lease *gtime.Duration, out *sentryapi.PrecopySnapshot) error {
+	l := cm.l
+	if !l.saveMu.TryLock() {
+		return linuxerr.EBUSY
+	}
+	defer l.saveMu.Unlock()
+	mf, err := cm.precopyMemoryFile()
+	if err != nil {
+		return err
+	}
+	conf := l.root.conf
+	if l.k.Platform.SeccompInfo().ConfigKey() != "systrap" {
+		return fmt.Errorf("pre-copy requires systrap: %w", linuxerr.EBUSY)
+	}
+	if conf.Network != config.NetworkSandbox && conf.Network != config.NetworkNone {
+		return fmt.Errorf("pre-copy does not support %s networking", conf.Network)
+	}
+	if specutils.NVProxyEnabled(l.root.spec, conf) || specutils.TPUProxyEnabled(l.root.spec, conf) {
+		return fmt.Errorf("pre-copy does not support GPU or TPU proxies")
+	}
+	if err := l.waitResumeForSave(); err != nil {
+		return err
+	}
+	if mf.IsAsyncLoading() || mf.TrackingWrites() {
+		return linuxerr.EBUSY
+	}
+	// Discover committed pages while tasks can still run. The cut uses
+	// SEEK_DATA for any pages that remain unknown or change afterwards.
+	if err := mf.UpdateUsage(nil); err != nil {
+		return fmt.Errorf("updating pre-copy memory usage: %w", err)
+	}
+	id, snap, err := mf.StartBatchedWriteTracking(*lease)
+	if err != nil {
+		return err
+	}
+	setPrecopySnapshot(out, id, snap)
+	out.Files = []*os.File{mf.File()}
+	return nil
+}
+
+func setPrecopySnapshot(out *sentryapi.PrecopySnapshot, id uint64, snap pgalloc.WriteSnapshot) {
+	out.SessionID = id
+	out.Size = snap.Size
+	out.Written = make([]sentryapi.PrecopyRange, len(snap.Written))
+	for i, fr := range snap.Written {
+		out.Written[i] = sentryapi.PrecopyRange{Start: fr.Start, End: fr.End}
+	}
+	out.Freed = make([]sentryapi.PrecopyRange, len(snap.Freed))
+	for i, fr := range snap.Freed {
+		out.Freed[i] = sentryapi.PrecopyRange{Start: fr.Start, End: fr.End}
+	}
+}
+
+// CollectPrecopy starts another write log before returning the previous one.
+// A renewal leaves the current log and mappings unchanged.
+func (cm *containerManager) CollectPrecopy(in *sentryapi.PrecopyCollectArgs, out *sentryapi.PrecopySnapshot) error {
+	// Even after a lease expires, a protection pass can still mutate
+	// pmas. Exclude other saves until the last revocation has finished.
+	if !cm.l.saveMu.TryLock() {
+		return linuxerr.EBUSY
+	}
+	defer cm.l.saveMu.Unlock()
+	mf, err := cm.precopyMemoryFile()
+	if err != nil {
+		return err
+	}
+	if in.ProtectThrough != 0 {
+		if in.RenewOnly {
+			return linuxerr.EINVAL
+		}
+		return mf.ProtectWritesThrough(in.SessionID, in.ProtectThrough)
+	}
+	if in.RenewOnly {
+		return mf.RenewWriteTracking(in.SessionID)
+	}
+	snap, err := mf.CollectWrites(in.SessionID)
+	if err != nil {
+		return err
+	}
+	setPrecopySnapshot(out, in.SessionID, snap)
+	return nil
+}
+
+// StopPrecopy aborts pre-copy before the cut. A cut owns its session until
+// the single Checkpoint RPC completes.
+func (cm *containerManager) StopPrecopy(id *uint64, _ *struct{}) error {
+	cm.l.saveMu.Lock()
+	defer cm.l.saveMu.Unlock()
+	mf, err := cm.precopyMemoryFile()
+	if err != nil {
+		return err
+	}
+	mf.StopWriteTracking(*id)
 	return nil
 }
 

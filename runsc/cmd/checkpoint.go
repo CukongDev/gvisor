@@ -37,6 +37,8 @@ type Checkpoint struct {
 	containerLoader
 	imagePath                 string
 	leaveRunning              bool
+	precopy                   bool
+	precopyOpts               sandbox.PrecopyOpts
 	compression               CheckpointCompression
 	excludeCommittedZeroPages bool
 	cudaCheckpointPath        string
@@ -74,7 +76,14 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.imagePath, "image-path", "", "directory path to saved container image")
 	f.BoolVar(&c.leaveRunning, "leave-running", false, "restart the container after checkpointing")
 	f.Var(newCheckpointCompressionValue(statefile.CompressionLevelDefault, &c.compression), "compression", "compress checkpoint image on disk. Values: none|flate-best-speed.")
-	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", true, "exclude committed zero-filled pages from checkpoint")
+	f.BoolVar(&c.precopy, "precopy", false, "stage application pages while the sandbox runs (systrap, local uncompressed images only)")
+	f.StringVar(&c.precopyOpts.StagingDir, "precopy-staging-dir", "", "directory outside the image for temporary pages (default <image-path>.precopy)")
+	f.Uint64Var(&c.precopyOpts.FinalBytes, "precopy-final-bytes", 32<<20, "maximum bytes in the last round before pausing")
+	f.Uint64Var(&c.precopyOpts.CutLimit, "precopy-cut-limit", 128<<20, "maximum final application write set in bytes, including freed 64 KiB windows (excludes private files and filesystem checkpoints)")
+	f.IntVar(&c.precopyOpts.MaxRounds, "precopy-max-rounds", 10, "maximum number of incremental copy rounds")
+	f.DurationVar(&c.precopyOpts.Timeout, "precopy-timeout", time.Minute, "deadline checked between pre-copy operations (does not interrupt blocking I/O or the checkpoint RPC)")
+	f.DurationVar(&c.precopyOpts.Lease, "precopy-lease", 10*time.Second, "stop tracking if the driver makes no progress for this long")
+	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", true, "exclude committed zero-filled pages from checkpoint (pre-copy always keeps committed application pages)")
 	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint pages file")
 	f.StringVar(&c.cudaCheckpointPath, "cuda-checkpoint-path", "", "path to the cuda-checkpoint binary in the container")
 	f.BoolVar(&c.cudaCheckpointSequential, "cuda-checkpoint-sequential", false, "run cuda-checkpoint sequentially in the container")
@@ -135,6 +144,9 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		StateEngine:                c.stateEngine.ptr(),
 	}
 
+	if c.precopy {
+		opts.Precopy = &c.precopyOpts
+	}
 	if err := cont.Checkpoint(conf, c.imagePath, opts); err != nil {
 		util.Fatalf("checkpoint failed: %v", err)
 	}

@@ -47,6 +47,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state"
@@ -3661,4 +3662,139 @@ func TestRestoreTakesFDParkingSocket(t *testing.T) {
 	expectOpen(t, r)
 	unix.Close(fds[1])
 	expectEOF(t, r)
+}
+
+type blockingWriteProtector struct {
+	entered, release chan struct{}
+}
+
+func (p *blockingWriteProtector) WriteProtect(memmap.FileRange) {
+	close(p.entered)
+	<-p.release
+}
+
+func TestPrecopyCollectExcludesSave(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+	cm := l.ctrl.manager
+	mf := l.k.MemoryFile()
+	id, _, err := mf.StartWriteTracking(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.StopWriteTracking(id)
+	p := &blockingWriteProtector{entered: make(chan struct{}), release: make(chan struct{})}
+	mf.RegisterWriteProtector(p)
+	defer mf.UnregisterWriteProtector(p)
+	done := make(chan error, 1)
+	go func() {
+		done <- cm.CollectPrecopy(&sentryapi.PrecopyCollectArgs{SessionID: id}, &sentryapi.PrecopySnapshot{})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("collection returned before revocation: %v", err)
+	case <-p.entered:
+	}
+	// Simulate expiry between revocations. Ordinary saves must still
+	// be excluded until the protection pass returns.
+	mf.StopWriteTracking(id)
+	if l.saveMu.TryLock() {
+		l.saveMu.Unlock()
+		t.Error("save lock released during revocation")
+	}
+	close(p.release)
+	if err := <-done; err == nil {
+		t.Error("expired collection succeeded")
+	}
+	if !l.saveMu.TryLock() {
+		t.Fatal("collection left save lock held")
+	}
+	l.saveMu.Unlock()
+}
+
+func TestPrecopySessions(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+	cm := l.ctrl.manager
+	lease := time.Minute
+	var first, second sentryapi.PrecopySnapshot
+	l.saveMu.Lock()
+	err := cm.StartPrecopy(&lease, &first)
+	l.saveMu.Unlock()
+	if err == nil {
+		t.Fatal("started pre-copy during another save")
+	}
+	if err := cm.StartPrecopy(&lease, &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Files) != 1 || first.Files[0] != l.k.MemoryFile().File() || first.SessionID == 0 {
+		t.Fatalf("unexpected start response %+v", first)
+	}
+	if err := cm.StartPrecopy(&lease, &second); err == nil {
+		t.Fatal("started two pre-copy sessions")
+	}
+	if err := cm.StopPrecopy(&first.SessionID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := cm.StartPrecopy(&lease, &second); err != nil {
+		t.Fatal(err)
+	}
+	defer cm.StopPrecopy(&second.SessionID, nil)
+	if err := cm.StopPrecopy(&first.SessionID, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got sentryapi.PrecopySnapshot
+	if err := cm.CollectPrecopy(&sentryapi.PrecopyCollectArgs{SessionID: first.SessionID}, &got); err == nil {
+		t.Fatal("stale session collected new writes")
+	}
+	if err := cm.CollectPrecopy(&sentryapi.PrecopyCollectArgs{SessionID: second.SessionID, RenewOnly: true}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if second.Size != 0 {
+		if err := cm.CollectPrecopy(&sentryapi.PrecopyCollectArgs{SessionID: second.SessionID, ProtectThrough: second.Size}, &got); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cm.CollectPrecopy(&sentryapi.PrecopyCollectArgs{SessionID: second.SessionID}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionID != second.SessionID || got.Size < second.Size || len(got.Files) != 0 {
+		t.Fatalf("unexpected collection %+v", got)
+	}
+}
+
+func TestPrecopyRefusesUnsupportedSandbox(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+	for _, tc := range []struct {
+		name string
+		conf config.Config
+		spec specs.Spec
+		want string
+	}{
+		{name: "host", conf: config.Config{Network: config.NetworkHost}, want: "networking"},
+		{name: "gpu", conf: config.Config{NVProxy: true}, want: "GPU"},
+		{name: "tpu", conf: config.Config{TPUProxy: true}, want: "TPU"},
+		{
+			name: "device",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidiactl"}}}},
+			want: "GPU",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := containerManager{l: &Loader{
+				k:     l.k,
+				state: started,
+				root:  containerInfo{conf: &tc.conf, spec: &tc.spec},
+			}}
+			lease := time.Minute
+			var out sentryapi.PrecopySnapshot
+			if err := cm.StartPrecopy(&lease, &out); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("StartPrecopy got %v, want error containing %q", err, tc.want)
+			}
+			if len(out.Files) != 0 || l.k.MemoryFile().TrackingWrites() {
+				t.Fatal("refused start left a descriptor or active write log")
+			}
+		})
+	}
 }
