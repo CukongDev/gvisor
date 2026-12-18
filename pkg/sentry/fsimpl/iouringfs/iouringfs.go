@@ -229,6 +229,7 @@ func (fd *FileDescription) mapSharedBuffers() error {
 		return err
 	}
 	fd.ioRingsBuf.init(rb)
+	fd.ioRingsBuf.mf, fd.ioRingsBuf.off = fd.mf, fd.rbmf.fr.Start
 
 	// Mapping for the CQEs array. This is contiguous to the header struct.
 	cqesOffset := uint64(fd.ioRings.SizeBytes())
@@ -238,6 +239,7 @@ func (fd *FileDescription) mapSharedBuffers() error {
 	}
 	cqes := rb.DropFirst(int(cqesOffset))
 	fd.cqesBuf.init(cqes)
+	fd.cqesBuf.mf, fd.cqesBuf.off = fd.mf, fd.rbmf.fr.Start+cqesOffset
 
 	// Mapping for the SQEs array.
 	sqes, err := fd.mf.MapInternal(fd.sqemf.fr, hostarch.ReadWrite)

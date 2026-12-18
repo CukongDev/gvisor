@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -33,6 +33,21 @@ go_library(
         "//pkg/tcpip",
         "//pkg/tcpip/header",
         "//pkg/tcpip/stack",
+        "//pkg/waiter",
+    ],
+)
+
+go_test(
+    name = "packetmmap_test",
+    size = "small",
+    srcs = ["ring_buffer_test.go"],
+    embed = [":packetmmap"],
+    deps = [
+        "//pkg/hostarch",
+        "//pkg/sentry/contexttest",
+        "//pkg/tcpip",
+        "//pkg/tcpip/stack",
+        "//pkg/tcpip/transport/packet",
         "//pkg/waiter",
     ],
 )

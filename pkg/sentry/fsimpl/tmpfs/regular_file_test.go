@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -644,6 +645,52 @@ func BenchmarkDiskBackedWrite(b *testing.B) {
 				if _, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); err != nil {
 					b.Fatalf("fd.PWrite failed: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestTrackedFileWrites(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk=%t", disk), func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			var fd *vfs.FileDescription
+			var mf *pgalloc.MemoryFile
+			if disk {
+				fd, mf = newDiskBackedFileFD(ctx, t)
+			} else {
+				file, cleanup, err := newFileFD(ctx, 0644)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanup()
+				fd, mf = file, pgalloc.MemoryFileFromContext(ctx)
+			}
+			data := bytes.Repeat([]byte{1}, int(hostWriteThreshold))
+			write := func() {
+				t.Helper()
+				if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(data), 0, vfs.WriteOptions{}); err != nil || n != int64(len(data)) {
+					t.Fatalf("PWrite returned %d, %v", n, err)
+				}
+			}
+			write()
+			id, _, err := mf.StartWriteTracking(time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mf.StopWriteTracking(id)
+			data[0]++
+			write()
+			s, err := mf.CollectWrites(id)
+			if err != nil || len(s.Written) == 0 {
+				t.Fatalf("overwrite recorded %v, %v", s, err)
+			}
+			if err := fd.SetStat(ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: uint64(len(data) - 1)}}); err != nil {
+				t.Fatal(err)
+			}
+			s, err = mf.CollectWrites(id)
+			if err != nil || len(s.Written) != 1 || len(s.Freed) != 0 {
+				t.Errorf("partial-page truncate recorded %v, %v", s, err)
 			}
 		})
 	}

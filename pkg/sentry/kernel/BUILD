@@ -446,6 +446,7 @@ go_test(
         "task_syscall_benchmark_test.go",
         "task_test.go",
         "timekeeper_test.go",
+        "write_tracking_test.go",
     ],
     embed = [":kernel"],
     deps = [

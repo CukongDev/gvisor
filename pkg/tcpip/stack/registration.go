@@ -187,6 +187,10 @@ type MappablePacketEndpoint interface {
 	// nil if there is none.
 	GetPacketMMapEndpoint() PacketMMapEndpoint
 
+	// DrainPacketMMap waits for in-flight deliveries to the packet
+	// ring to complete. It does not prevent subsequent deliveries.
+	DrainPacketMMap()
+
 	// HandlePacketMMapCopy is a function that is called when a packet received is
 	// too large for the buffer size specified for the memory mapped endpoint. In
 	// this case, the packet is copied and passed to the original packet endpoint.

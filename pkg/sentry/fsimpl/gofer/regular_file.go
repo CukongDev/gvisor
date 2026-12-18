@@ -524,7 +524,8 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		case seg.Ok():
 			// Get internal mappings from the cache.
 			segMR := seg.Range().Intersect(mr)
-			ims, err := mf.MapInternal(seg.FileRangeOf(segMR), hostarch.Write)
+			fr := seg.FileRangeOf(segMR)
+			ims, err := mf.MapInternal(fr, hostarch.Write)
 			if err != nil {
 				retErr = err
 				goto exitLoop
@@ -532,6 +533,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 
 			// Copy to internal mappings.
 			n, err := safemem.CopySeq(ims, srcs)
+			mf.MarkWritten(memmap.FileRange{Start: fr.Start, End: fr.Start + n})
 			done += n
 			rw.off += n
 			srcs = srcs.DropFirst64(n)

@@ -266,6 +266,7 @@ func (s *FileRangeSet) Truncate(end uint64, mf *pgalloc.MemoryFile) uint64 {
 		if _, err := safemem.ZeroSeq(ims); err != nil {
 			panic(fmt.Sprintf("Zeroing %v failed: %v", fr, err))
 		}
+		mf.MarkWritten(fr)
 	}
 	return pagesFreed
 }

@@ -21,10 +21,13 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 func TestSharedBufferViewInHeadBlock(t *testing.T) {
@@ -226,5 +229,93 @@ func TestCompletionResult(t *testing.T) {
 				t.Errorf("completionResult(%d, %v) = %d, want %d", test.n, wrapped, got, test.want)
 			}
 		})
+	}
+}
+
+func TestTrackedRingWriteback(t *testing.T) {
+	mf := pgalloc.MemoryFileFromContext(contexttest.Context(t))
+	fr, err := mf.Allocate(pgalloc.WriteWindow*2, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	id, _, err := mf.StartWriteTracking(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.StopWriteTracking(id)
+	for _, split := range []bool{false, true} {
+		backing := make([]byte, 32)
+		var b sharedBuffer
+		if split {
+			b.init(safemem.BlockSeqFromSlice([]safemem.Block{
+				safemem.BlockFromSafeSlice(backing[:8]),
+				safemem.BlockFromSafeSlice(backing[8:]),
+			}))
+		} else {
+			b.init(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(backing)))
+		}
+		b.mf, b.off = mf, fr.Start+pgalloc.WriteWindow-16
+		v, err := b.view(len(backing))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v[16] = 1
+		if _, err := b.writebackWindow(16, 1); err != nil {
+			t.Fatal(err)
+		}
+		s, err := mf.CollectWrites(id)
+		if err != nil || len(s.Written) != 1 || s.Written[0].Start != fr.Start+pgalloc.WriteWindow || backing[16] != 1 {
+			t.Errorf("split=%t: writeback recorded %v, %v", split, s, err)
+		}
+	}
+}
+
+func TestTrackedRingMappings(t *testing.T) {
+	mf := pgalloc.MemoryFileFromContext(contexttest.Context(t))
+	fd := FileDescription{mf: mf}
+	var err error
+	fd.rbmf.fr, err = mf.Allocate(2*pgalloc.WriteWindow, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fd.rbmf.fr)
+	fd.sqemf.fr, err = mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fd.sqemf.fr)
+	id, _, err := mf.StartWriteTracking(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.StopWriteTracking(id)
+	check := func(buf *sharedBuffer, off int, want uint64) {
+		t.Helper()
+		v, err := buf.view(off + 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v[off]++
+		if _, err := buf.writebackWindow(off, 1); err != nil {
+			t.Fatal(err)
+		}
+		s, err := mf.CollectWrites(id)
+		if err != nil || len(s.Written) != 1 || s.Written[0].Start != want || s.Written[0].Length() != pgalloc.WriteWindow {
+			t.Fatalf("offset %d recorded %v, %v, want window at %#x", off, s, err, want)
+		}
+	}
+	header, ok := hostarch.CacheLineRoundUp(uint64(fd.ioRings.SizeBytes()))
+	if !ok {
+		t.Fatal("ring header size overflow")
+	}
+	start := fd.rbmf.fr.Start
+	next := (start + pgalloc.WriteWindow) &^ (pgalloc.WriteWindow - 1)
+	for i := 0; i < 2; i++ {
+		if err := fd.mapSharedBuffers(); err != nil {
+			t.Fatal(err)
+		}
+		check(&fd.ioRingsBuf, 0, next-pgalloc.WriteWindow)
+		check(&fd.cqesBuf, int(next-start-header), next)
 	}
 }

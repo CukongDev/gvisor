@@ -1698,6 +1698,14 @@ func (k *Kernel) Start() error {
 	k.tasks.mu.RLock()
 	ts := make([]*Task, 0, len(k.tasks.Root.tids))
 	for t := range k.tasks.Root.tids {
+		// Rebuild the transient registry for images present at startup.
+		// No task goroutines are running yet.
+		if m := t.image.MemoryManager; m != nil {
+			k.mf.RegisterWriteProtector(m)
+		}
+		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok && r.image != nil && r.image.MemoryManager != nil {
+			k.mf.RegisterWriteProtector(r.image.MemoryManager)
+		}
 		ts = append(ts, t)
 	}
 	k.tasks.mu.RUnlock()

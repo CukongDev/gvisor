@@ -146,6 +146,7 @@ go_library(
         "syscalls.go",
         "vma.go",
         "vma_set.go",
+        "write_tracking.go",
     ],
     imports = [
         "gvisor.dev/gvisor/pkg/sentry/checkpoint",
@@ -182,7 +183,10 @@ go_library(
 go_test(
     name = "mm_test",
     size = "small",
-    srcs = ["mm_test.go"],
+    srcs = [
+        "mm_test.go",
+        "write_tracking_test.go",
+    ],
     embed = [":mm"],
     deps = [
         "//pkg/context",

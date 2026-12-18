@@ -255,10 +255,7 @@ func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.Fil
 	if err != nil {
 		return memmap.FileRange{}, err
 	}
-	dsts, err := i.fs.memoryFile.MapInternal(fr, hostarch.Write)
-	if err == nil {
-		_, err = safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data)))
-	}
+	_, err = i.fs.memoryFile.CopyFrom(fr, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data)))
 	if err != nil {
 		i.fs.memoryFile.DecRef(fr)
 		return memmap.FileRange{}, err

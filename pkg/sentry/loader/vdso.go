@@ -200,13 +200,7 @@ func PrepareVDSO(mf *pgalloc.MemoryFile) (*VDSO, error) {
 		return nil, fmt.Errorf("unable to allocate VDSO memory: %v", err)
 	}
 
-	ims, err := mf.MapInternal(vdso, hostarch.ReadWrite)
-	if err != nil {
-		mf.DecRef(vdso)
-		return nil, fmt.Errorf("unable to map VDSO memory: %v", err)
-	}
-
-	_, err = safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(vdsodata.Binary)))
+	_, err = mf.CopyFrom(vdso, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(vdsodata.Binary)))
 	if err != nil {
 		mf.DecRef(vdso)
 		return nil, fmt.Errorf("unable to copy VDSO into memory: %v", err)

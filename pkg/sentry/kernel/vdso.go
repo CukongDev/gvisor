@@ -155,6 +155,8 @@ func (v *VDSOParamPage) Write(f func() vdsoParams) error {
 		panic("Out-of-order sequence count")
 	}
 
+	// The first swap writes the sequence counter even on a mismatch.
+	defer v.mf.MarkWritten(v.fr)
 	err = v.incrementSeq(paramPage)
 	if err != nil {
 		return err

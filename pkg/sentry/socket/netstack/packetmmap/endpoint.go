@@ -68,6 +68,8 @@ type Endpoint struct {
 	txRingBuffer ringBuffer
 
 	// +checklocks:mu
+	rxRegistered bool `state:"nosave"`
+	// +checklocks:mu
 	mappedBytes uint64
 	// +checklocks:mu
 	closing bool
@@ -147,6 +149,7 @@ func (m *Endpoint) Init(ctx context.Context, opts stack.PacketMMapOpts) error {
 		if err := m.rxRingBuffer.init(ctx, opts.Req); err != nil {
 			return err
 		}
+		m.rxRegistered = false
 		m.mode |= rxRingBuffer
 	} else {
 		if err := m.txRingBuffer.init(ctx, opts.Req); err != nil {
@@ -213,6 +216,14 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 	if m.mode&rxRingBuffer == 0 {
 		m.mu.Unlock()
 		return false
+	}
+	if !m.rxRegistered {
+		m.rxRingBuffer.registerWriter(m.packetEP.DrainPacketMMap)
+		m.rxRegistered = true
+	}
+	if m.rxRingBuffer.mf.AsyncWritesPaused() {
+		m.mu.Unlock()
+		return true
 	}
 	cooked := m.cooked
 	stats := m.stack.Stats()

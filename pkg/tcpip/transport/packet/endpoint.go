@@ -624,3 +624,10 @@ func (ep *endpoint) GetPacketMMapEndpoint() stack.PacketMMapEndpoint {
 	defer ep.packetMmapMu.RUnlock()
 	return ep.packetMMapEp
 }
+
+// DrainPacketMMap implements stack.MappablePacketEndpoint.DrainPacketMMap.
+func (ep *endpoint) DrainPacketMMap() {
+	// HandlePacket holds the read lock for the entire delivery.
+	ep.packetMmapMu.Lock()
+	defer ep.packetMmapMu.Unlock()
+}

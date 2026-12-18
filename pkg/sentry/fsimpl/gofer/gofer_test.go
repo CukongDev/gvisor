@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -813,5 +814,46 @@ func TestCompleteRestoreDirectFSNoProcSelfFD(t *testing.T) {
 	err := fs.CompleteRestore(ctx, vfs.CompleteRestoreOptions{})
 	if err == nil || !strings.Contains(err.Error(), "SetProcSelfFD") {
 		t.Fatalf("CompleteRestore() = %v, want SetProcSelfFD error", err)
+	}
+}
+
+func TestTrackedCacheWrite(t *testing.T) {
+	size := uint64(hostarch.PageSize)
+	ctx, creds, _, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+		Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode: linux.S_IFREG | 0666, DevMinor: 1, Ino: 100, Size: size,
+	}, "cache=fscache")
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	i := fd.Dentry().Impl().(*dentry).inode
+	mf := i.fs.mf
+	fr, err := mf.Allocate(size, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.dataMu.Lock()
+	i.cache.InsertRange(memmap.MappableRange{End: size}, fr.Start)
+	i.dataMu.Unlock()
+	defer func() {
+		i.dataMu.Lock()
+		i.dirty.MarkClean(memmap.MappableRange{End: size})
+		i.cache.DropAll(mf)
+		i.dataMu.Unlock()
+	}()
+	id, _, err := mf.StartWriteTracking(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.StopWriteTracking(id)
+	if _, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte{1}), 0, vfs.WriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := mf.CollectWrites(id)
+	if err != nil || len(s.Written) != 1 || !s.Written[0].IsSupersetOf(fr) {
+		t.Errorf("cached write recorded %v, %v, want coverage of %v", s, err, fr)
 	}
 }

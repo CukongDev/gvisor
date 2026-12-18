@@ -998,6 +998,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		case seg.Ok():
 			fr := seg.FileRangeOf(seg.Range().Intersect(mr))
 			n, err := rw.writeToMF(fr, srcs)
+			fs.mf.MarkWritten(memmap.FileRange{Start: fr.Start, End: fr.Start + n})
 			done += n
 			rw.off += uint64(n)
 			srcs = srcs.DropFirst64(n)

@@ -53,7 +53,7 @@ func (mm *MemoryManager) existingPMAsLocked(ar hostarch.AddrRange, at hostarch.A
 		if ignorePermissions {
 			perms = pma.maxPerms
 		}
-		if !perms.SupersetOf(at) {
+		if !perms.SupersetOf(at) || (at.Write && pma.writeTracked) {
 			return pmaIterator{}
 		}
 		if needInternalMappings && pma.internalMappings.IsEmpty() && !pseg.internalMappingsUncached() {
@@ -392,6 +392,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							file:           t.File,
 							off:            t.Offset,
 							translatePerms: t.Perms,
+							writeTracked:   t.File == mm.mf && mm.mf.TrackingWrites(),
 							effectivePerms: vma.effectivePerms.Intersect(t.Perms),
 							maxPerms:       vma.maxPerms.Intersect(t.Perms),
 						}
@@ -411,6 +412,9 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// The error returned by Translate is only significant if
 					// it occurred before ar.End.
 					if err != nil && vseg.addrRangeOf(ts[len(ts)-1].Source).End < ar.End {
+						if at.Write {
+							mm.markPartialTranslations(ts)
+						}
 						return pstart, pgap, err
 					}
 					// Rewind pseg to the first pma inserted and continue the
@@ -506,6 +510,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					oldpma.effectivePerms = vma.effectivePerms
 					oldpma.maxPerms = vma.maxPerms
 					oldpma.needCOW = false
+					oldpma.writeTracked = false
 					oldpma.private = true
 					oldpma.huge = huge
 					oldpma.internalMappings = safemem.BlockSeq{}
@@ -569,6 +574,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							file:           t.File,
 							off:            t.Offset,
 							translatePerms: t.Perms,
+							writeTracked:   t.File == mm.mf && mm.mf.TrackingWrites(),
 							effectivePerms: vma.effectivePerms.Intersect(t.Perms),
 							maxPerms:       vma.maxPerms.Intersect(t.Perms),
 						}
@@ -584,16 +590,25 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// The error returned by Translate is only significant if
 					// it occurred before ar.End.
 					if err != nil && pseg.End() < ar.End {
+						if at.Write {
+							mm.markPartialTranslations(ts)
+						}
 						return pstart, pgap, err
 					}
-					// Ensure pseg and pgap are correct for the next iteration
-					// of the loop.
-					if pgap.Range().Length() == 0 {
+					// A retranslation can install tracked pmas. Revisit them
+					// before granting a Sentry writer access to the mapping.
+					if (at.Write || forPin) && mm.mf.TrackingWrites() {
+						pseg, pgap = mm.findOrSeekPrevUpperBoundPMA(reqAR.Start, pgap), pmaGapIterator{}
+					} else if pgap.Range().Length() == 0 {
 						pseg, pgap = pgap.NextSegment(), pmaGapIterator{}
 					} else {
 						pseg = pmaIterator{}
 					}
 				} else {
+					if oldpma.writeTracked && (at.Write || forPin) && pseg.End() > ar.Start {
+						pseg = mm.grantWriteLocked(pseg, ar, vseg.Range())
+						pstart = pmaIterator{}
+					}
 					// We have a usable pma; continue.
 					pseg, pgap = pseg.NextNonEmpty()
 				}
@@ -796,12 +811,14 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 		fr := pseg.fileRangeOf(psar)
 		f.IncRef(fr, memCgID)
 		prs = append(prs, PinnedRange{
+			owner:  mm.mf,
 			Source: psar,
 			File:   f,
 			Offset: fr.Start,
 		})
 		pseg = pseg.NextSegment()
 	}
+	mm.mf.AddPinned(uint64(ar.Length()))
 	mm.activeMu.Unlock()
 
 	// Return the first error in order of progress through ar.
@@ -813,6 +830,9 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 
 // PinnedRanges are returned by MemoryManager.Pin.
 type PinnedRange struct {
+	// owner accounts for pins across all address spaces in the sandbox.
+	owner *pgalloc.MemoryFile
+
 	// Source is the corresponding range of addresses.
 	Source hostarch.AddrRange
 
@@ -830,8 +850,14 @@ func (pr PinnedRange) FileRange() memmap.FileRange {
 
 // Unpin releases the reference held by prs.
 func Unpin(prs []PinnedRange) {
+	var n uint64
 	for i := range prs {
 		prs[i].File.DecRef(prs[i].FileRange())
+		n += uint64(prs[i].Source.Length())
+		if i+1 == len(prs) || prs[i].owner != prs[i+1].owner {
+			prs[i].owner.RemovePinned(n)
+			n = 0
+		}
 	}
 }
 
@@ -1000,6 +1026,7 @@ func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.Addr
 		pma1.effectivePerms != pma2.effectivePerms ||
 		pma1.maxPerms != pma2.maxPerms ||
 		pma1.needCOW != pma2.needCOW ||
+		pma1.writeTracked != pma2.writeTracked ||
 		pma1.private != pma2.private ||
 		pma1.huge != pma2.huge {
 		return pma{}, false

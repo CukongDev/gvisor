@@ -40,5 +40,7 @@ go_test(
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/safemem",
+        "//pkg/sentry/contexttest",
+        "//pkg/sentry/pgalloc",
     ],
 )

@@ -18,6 +18,8 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 // sharedBuffer represents a memory buffer shared between the sentry and
@@ -68,6 +70,10 @@ for !done {
 // sharedBuffer is *not* thread safe.
 type sharedBuffer struct {
 	bs safemem.BlockSeq
+
+	// mf and off identify the backing bytes of a writable buffer.
+	mf  *pgalloc.MemoryFile
+	off uint64
 
 	// copy is allocated once and reused on subsequent calls to view. We don't
 	// use the Task's copy scratch buffer because these buffers may be accessed
@@ -144,6 +150,16 @@ func (b *sharedBuffer) writebackWindow(off, len int) (refetch bool, err error) {
 		panic(fmt.Sprintf("iouringfs: requested writeback to shared buffer from offset %d for %d bytes would overflow underlying region of size %d", off, len, b.bs.NumBytes()))
 	}
 
+	refetch, err = b.flush(off, len)
+	// A direct view changes the file even when flush needs no copy.
+	if b.mf != nil {
+		start := b.off + uint64(off)
+		b.mf.MarkWritten(memmap.FileRange{Start: start, End: start + uint64(len)})
+	}
+	return refetch, err
+}
+
+func (b *sharedBuffer) flush(off, len int) (bool, error) {
 	if !b.needsWriteback {
 		return false, nil
 	}

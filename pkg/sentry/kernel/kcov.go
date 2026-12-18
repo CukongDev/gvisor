@@ -349,14 +349,7 @@ func (rw *kcovReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error)
 		end = wend
 	}
 
-	// Get internal mapping.
-	bs, err := rw.mf.MapInternal(memmap.FileRange{start, end}, hostarch.Write)
-	if err != nil {
-		return 0, err
-	}
-
-	// Copy to internal mapping.
-	n, err := safemem.CopySeq(bs, srcs)
+	n, err := rw.mf.CopyFrom(memmap.FileRange{start, end}, srcs)
 	rw.off += n
 	return n, err
 }

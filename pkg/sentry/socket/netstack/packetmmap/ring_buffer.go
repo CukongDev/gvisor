@@ -94,11 +94,20 @@ func (rb *ringBuffer) init(ctx context.Context, req *tcpip.TpacketReq) error {
 	return nil
 }
 
+// registerWriter registers the ring before its first packet, including
+// after restore. The owning endpoint must be locked.
+func (rb *ringBuffer) registerWriter(drain func()) {
+	rb.dataMu.RLock()
+	defer rb.dataMu.RUnlock()
+	rb.mf.AddAlwaysWritten(rb.data, drain)
+}
+
 // destroy destroys the packet ring buffer.
 //
 // The owning endpoint must be locked when calling this function.
 func (rb *ringBuffer) destroy() {
 	rb.dataMu.Lock()
+	rb.mf.RemoveAlwaysWritten(rb.data)
 	rb.mf.DecRef(rb.data)
 	rb.dataMu.Unlock()
 }

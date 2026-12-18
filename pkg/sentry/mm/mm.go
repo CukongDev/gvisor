@@ -421,6 +421,11 @@ type pma struct {
 	// needCOW is true if writes to the mapping must be propagated to a copy.
 	needCOW bool
 
+	// writeTracked withholds write access independently of permissions and
+	// copy-on-write. Outside of rearming, each unflagged pma backed by the
+	// tracked file is covered by the write log or pending initial copy.
+	writeTracked bool `state:"nosave"`
+
 	// private is true if this pma represents private memory.
 	//
 	// If private is true, file must be MemoryManager.mfp.MemoryFile(), and

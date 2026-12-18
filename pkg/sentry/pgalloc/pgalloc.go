@@ -214,6 +214,8 @@ type MemoryFile struct {
 	// asyncLoadTempRefs is protected by mu.
 	asyncLoadTempRefs tempRefSet
 
+	tracking writeTracker
+
 	// file is the backing file. The file pointer is immutable.
 	file *os.File
 
@@ -755,7 +757,8 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 				return memmap.FileRange{}, err
 			}
 		}
-		n, err := safemem.ReadFullToBlocks(alloc.opts.ReaderFunc, dsts)
+		var n uint64
+		n, err = safemem.ReadFullToBlocks(alloc.opts.ReaderFunc, dsts)
 		un := uint64(hostarch.Addr(n).RoundDown())
 		if un < length {
 			// Free unused memory and update fr to contain only the memory that is
@@ -763,12 +766,10 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 			f.DecRef(memmap.FileRange{fr.Start + un, fr.End})
 			fr.End = fr.Start + un
 		}
-		if err != nil {
-			return fr, err
-		}
 	}
-
-	return fr, nil
+	// A short ReaderFunc may return both an error and a usable prefix.
+	f.MarkWritten(fr)
+	return fr, err
 }
 
 func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.FileRange, err error) {
@@ -1228,6 +1229,7 @@ func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
 		// least ensures that the pages will be zeroed when reallocated.
 		f.manuallyZero(fr)
 	}
+	f.markFreed(fr)
 }
 
 // HasUniqueRef returns true if all pages in the given range have exactly one
@@ -1635,6 +1637,17 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 	if freeFR.Length() != 0 {
 		f.unfreeHuge.RemoveFullRange(freeFR)
 	}
+}
+
+// CopyFrom copies srcs to the start of fr and records any written prefix.
+func (f *MemoryFile) CopyFrom(fr memmap.FileRange, srcs safemem.BlockSeq) (uint64, error) {
+	dsts, err := f.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		return 0, err
+	}
+	n, err := safemem.CopySeq(dsts, srcs)
+	f.MarkWritten(memmap.FileRange{Start: fr.Start, End: fr.Start + n})
+	return n, err
 }
 
 // MapInternal implements memmap.File.MapInternal.

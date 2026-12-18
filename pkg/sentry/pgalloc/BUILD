@@ -188,6 +188,7 @@ go_library(
         "temp_ref_set.go",
         "unfree_set.go",
         "unwaste_set.go",
+        "write_tracking.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
@@ -230,12 +231,14 @@ go_test(
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
         "save_restore_test.go",
+        "write_tracking_test.go",
     ],
     embed = [":pgalloc"],
     deps = [
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/memutil",
+        "//pkg/safemem",
         "//pkg/sentry/memmap",
         "//pkg/sentry/state/stateio",
         "@org_golang_x_sys//unix:go_default_library",
