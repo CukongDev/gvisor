@@ -180,16 +180,16 @@ func (e *Endpoint) closeEndpointAtRestore() {
 //
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
-func (e *Endpoint) Restore(s *stack.Stack) {
+func (e *Endpoint) Restore(_ *stack.Stack) {
 	if !e.EndpointState().closed() {
-		e.keepalive.timer.init(s.Clock(), timerHandler(e, e.keepaliveTimerExpired))
+		e.keepalive.timer.init(e, e.keepaliveTimerExpired)
 	}
 	if snd := e.snd; snd != nil {
-		snd.resendTimer.init(s.Clock(), timerHandler(e, e.snd.retransmitTimerExpired))
-		snd.reorderTimer.init(s.Clock(), timerHandler(e, e.snd.rc.reorderTimerExpired))
-		snd.probeTimer.init(s.Clock(), timerHandler(e, e.snd.probeTimerExpired))
-		snd.corkTimer.init(s.Clock(), timerHandler(e, e.snd.corkTimerExpired))
-		snd.ackTimer.init(s.Clock(), timerHandler(e, e.snd.ackTimerExpired))
+		snd.resendTimer.init(e, e.snd.retransmitTimerExpired)
+		snd.reorderTimer.init(e, e.snd.rc.reorderTimerExpired)
+		snd.probeTimer.init(e, e.snd.probeTimerExpired)
+		snd.corkTimer.init(e, e.snd.corkTimerExpired)
+		snd.ackTimer.init(e, e.snd.ackTimerExpired)
 	}
 	e.ops.InitHandler(e, e.stack, GetTCPSendBufferLimits, GetTCPReceiveBufferLimits)
 	e.segmentQueue.thaw()
@@ -315,7 +315,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			e.setEndpointState(StateListen)
 			// Initialize the listening context.
 			rcvWnd := seqnum.Size(e.receiveBufferAvailable())
-			e.listenCtx = newListenContext(e.stack, e.protocol, e, rcvWnd, e.ops.GetV6Only(), e.NetProto)
+			e.listenCtx = newListenContext(e.stack, e.protocol, rcvWnd, e.ops.GetV6Only(), e.NetProto)
 			e.UnlockUser()
 			e.requeueOnRestore()
 			listenLoading.Done()

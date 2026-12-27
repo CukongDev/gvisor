@@ -462,6 +462,11 @@ type Endpoint struct {
 	boundPortFlags    ports.Flags
 	boundDest         netip.AddrPort
 
+	// A caller-selected local port remains reserved on a refused active open.
+	//
+	// +checklocks:mu
+	fixedBindPort bool
+
 	// boundAddr is the local address that was used to reserve the port. It
 	// differs from TransportEndpointInfo.ID.Local.Addr() when the endpoint is
 	// bound to the wildcard address and connects using a concrete address.
@@ -962,7 +967,7 @@ func newEndpoint(s *stack.Stack, protocol *protocol, netProto tcpip.NetworkProto
 
 	// TODO(https://gvisor.dev/issues/7493): Defer creating the timer until TCP connection becomes
 	// established.
-	e.keepalive.timer.init(e.stack.Clock(), timerHandler(e, e.keepaliveTimerExpired))
+	e.keepalive.timer.init(e, e.keepaliveTimerExpired)
 
 	return e
 }
@@ -1154,21 +1159,7 @@ func (e *Endpoint) closeNoShutdownLocked() {
 			e.isRegistered = false
 		}
 
-		portRes := ports.Reservation{
-			Networks:     e.boundNetProtos,
-			Transport:    ProtocolNumber,
-			Local:        netip.AddrPortFrom(e.boundAddr, e.TransportEndpointInfo.ID.Local.Port()),
-			Flags:        e.boundPortFlags,
-			BindToDevice: e.boundBindToDevice,
-			Dest:         e.boundDest,
-		}
-		e.stack.ReleasePort(portRes)
-		e.isPortReserved = false
-		e.boundBindToDevice = 0
-		e.boundPortFlags = ports.Flags{}
-		e.boundDest = netip.AddrPort{}
-		e.boundAddr = netip.Addr{}
-		e.boundNetProtos = nil
+		e.releasePortLocked()
 	}
 
 	// Mark endpoint as closed.
@@ -1235,9 +1226,41 @@ func (e *Endpoint) closePendingAcceptableConnectionsLocked() {
 	}
 }
 
+// +checklocks:e.mu
+func (e *Endpoint) releasePortLocked() {
+	if e.isPortReserved {
+		portRes := ports.Reservation{
+			Networks:     e.boundNetProtos,
+			Transport:    ProtocolNumber,
+			Local:        netip.AddrPortFrom(e.boundAddr, e.TransportEndpointInfo.ID.Local.Port()),
+			Flags:        e.boundPortFlags,
+			BindToDevice: e.boundBindToDevice,
+			Dest:         e.boundDest,
+		}
+		e.stack.ReleasePort(portRes)
+		e.isPortReserved = false
+	}
+	e.boundBindToDevice = 0
+	e.boundPortFlags = ports.Flags{}
+	e.boundDest = netip.AddrPort{}
+	e.boundAddr = netip.Addr{}
+	e.boundNetProtos = nil
+}
+
 // cleanupLocked frees all resources associated with the endpoint.
 // +checklocks:e.mu
 func (e *Endpoint) cleanupLocked() {
+	e.cleanupEndpointLocked(false /* keepPort */)
+}
+
+// +checklocks:e.mu
+func (e *Endpoint) cleanupFailedOpenLocked() {
+	keepPort := !e.closed && e.EndpointState().connecting() && e.h != nil && e.h.active && e.fixedBindPort
+	e.cleanupEndpointLocked(keepPort)
+}
+
+// +checklocks:e.mu
+func (e *Endpoint) cleanupEndpointLocked(keepPort bool) {
 	if e.snd != nil {
 		e.snd.resendTimer.cleanup()
 		e.snd.probeTimer.cleanup()
@@ -1272,23 +1295,9 @@ func (e *Endpoint) cleanupLocked() {
 		e.isRegistered = false
 	}
 
-	if e.isPortReserved {
-		portRes := ports.Reservation{
-			Networks:     e.boundNetProtos,
-			Transport:    ProtocolNumber,
-			Local:        netip.AddrPortFrom(e.boundAddr, e.TransportEndpointInfo.ID.Local.Port()),
-			Flags:        e.boundPortFlags,
-			BindToDevice: e.boundBindToDevice,
-			Dest:         e.boundDest,
-		}
-		e.stack.ReleasePort(portRes)
-		e.isPortReserved = false
+	if !keepPort {
+		e.releasePortLocked()
 	}
-	e.boundBindToDevice = 0
-	e.boundPortFlags = ports.Flags{}
-	e.boundDest = netip.AddrPort{}
-	e.boundAddr = netip.Addr{}
-	e.boundNetProtos = nil
 
 	if e.route != nil {
 		e.route.Release()
@@ -1314,17 +1323,20 @@ func wndFromSpace(space int) int {
 // initialReceiveWindow returns the initial receive window to advertise in the
 // SYN/SYN-ACK.
 func (e *Endpoint) initialReceiveWindow() int {
-	rcvWnd := wndFromSpace(e.receiveBufferAvailable())
+	return e.initialReceiveWindowFor(e.route, e.receiveBufferAvailable(), e.rcvWndScaleForHandshake())
+}
+
+func (e *Endpoint) initialReceiveWindowFor(route *stack.Route, rcvBufAvail, rcvWndScale int) int {
+	rcvWnd := wndFromSpace(rcvBufAvail)
 	if rcvWnd > math.MaxUint16 {
 		rcvWnd = math.MaxUint16
 	}
 
 	// Use the user supplied MSS, if available.
-	routeWnd := InitialCwnd * int(calculateAdvertisedMSS(e.userMSS, e.route)) * 2
+	routeWnd := InitialCwnd * int(calculateAdvertisedMSS(e.userMSS, route)) * 2
 	if rcvWnd > routeWnd {
 		rcvWnd = routeWnd
 	}
-	rcvWndScale := e.rcvWndScaleForHandshake()
 
 	// Round-down the rcvWnd to a multiple of wndScale. This ensures that the
 	// window offered in SYN won't be reduced due to the loss of precision if
@@ -1338,6 +1350,24 @@ func (e *Endpoint) initialReceiveWindow() int {
 	}
 
 	return rcvWnd
+}
+
+// childReceiveBufferSettings returns the receive buffer size and explicit
+// SO_RCVBUF lock state to inherit on newly accepted connections.
+func (e *Endpoint) childReceiveBufferSettings() (rcvBufSize int64, rcvBufLocked bool) {
+	e.rcvQueueMu.Lock()
+	rcvBufSize = e.ops.GetReceiveBufferSize()
+	rcvBufLocked = e.RcvAutoParams.UserDisabled
+	e.rcvQueueMu.Unlock()
+	return rcvBufSize, rcvBufLocked
+}
+
+// synCookieReceiveWindow computes the initial receive window to advertise in a
+// SYN-cookie SYN-ACK. SYN cookies do not negotiate window scaling (WS=-1), so
+// the window is computed unscaled (scale 0) from the listener's current
+// receive buffer size and route MSS to match the child created on the ACK.
+func (e *Endpoint) synCookieReceiveWindow(route *stack.Route) seqnum.Size {
+	return seqnum.Size(e.initialReceiveWindowFor(route, int(e.ops.GetReceiveBufferSize()), 0 /* rcvWndScale */))
 }
 
 // ModerateRecvBuf adjusts the receive buffer and the advertised window
@@ -1913,8 +1943,9 @@ func (e *Endpoint) getSendBufferSize() int {
 //
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
-func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz, oldSz int64) (newSz int64, postSet func()) {
+func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz int64, set func(int64)) {
 	e.LockUser()
+	defer e.UnlockUser()
 
 	sendNonZeroWindowUpdate := false
 	e.rcvQueueMu.Lock()
@@ -1929,9 +1960,16 @@ func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz, oldSz int64) (newSz int64, p
 		rcvBufSz = minSz
 	}
 
+	oldSz := e.ops.GetReceiveBufferSize()
 	availBefore := wndFromSpace(e.receiveBufferAvailableLocked(int(oldSz)))
 	availAfter := wndFromSpace(e.receiveBufferAvailableLocked(int(rcvBufSz)))
 	e.RcvAutoParams.Disabled = true
+	e.RcvAutoParams.UserDisabled = true
+	// Commit the new receive buffer size once under e.mu and e.rcvQueueMu
+	// together with UserDisabled so concurrent handshake processing on a
+	// listening endpoint cannot observe a torn (size, lock) pair or have a
+	// later store revert an intervening resize.
+	set(rcvBufSz)
 
 	// Immediately send an ACK to uncork the sender silly window
 	// syndrome prevetion, when our available space grows above aMSS
@@ -1942,16 +1980,9 @@ func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz, oldSz int64) (newSz int64, p
 
 	e.rcvQueueMu.Unlock()
 
-	postSet = func() {
-		e.LockUser()
-		defer e.UnlockUser()
-		if e.EndpointState().connected() && sendNonZeroWindowUpdate {
-			e.rcv.nonZeroWindow()
-		}
-
+	if e.EndpointState().connected() && sendNonZeroWindowUpdate {
+		e.rcv.nonZeroWindow()
 	}
-	e.UnlockUser()
-	return rcvBufSz, postSet
 }
 
 // OnSetSendBufferSize implements tcpip.SocketOptionsHandler.OnSetSendBufferSize.
@@ -2123,12 +2154,10 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 		for _, cc := range availCC {
 			if *v == tcpip.CongestionControlOption(cc) {
 				e.LockUser()
-				state := e.EndpointState()
-				e.cc = *v
 				e.ccSetBySockOpt = true
-				switch state {
-				case StateEstablished:
-					if e.EndpointState() == state {
+				if e.cc != *v {
+					e.cc = *v
+					if e.EndpointState().connected() {
 						e.snd.cc = e.snd.initCongestionControl(e.cc)
 					}
 				}
@@ -2479,10 +2508,10 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 
 				tcpEP := transEP.(*Endpoint)
 				tcpEP.LockUser()
-				// If the endpoint is not in TIME-WAIT or if it is in TIME-WAIT but
-				// less than 1 second has elapsed since its recentTS was updated then
-				// we cannot reuse the port.
-				if tcpEP.EndpointState() != StateTimeWait || e.stack.Clock().NowMonotonic().Sub(tcpEP.recentTSTime) < 1*time.Second {
+				// Reuse requires a timestamp from the old connection, as in
+				// Linux's tcp_twsk_unique. If timestamps were not negotiated,
+				// recentTSTime was never initialized.
+				if tcpEP.EndpointState() != StateTimeWait || !tcpEP.SendTSOk || e.stack.Clock().NowMonotonic().Sub(tcpEP.recentTSTime) < time.Second {
 					tcpEP.UnlockUser()
 					return false, nil
 				}
@@ -2885,7 +2914,7 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 
 	// Initialize the listening context.
 	rcvWnd := seqnum.Size(e.receiveBufferAvailable())
-	e.listenCtx = newListenContext(e.stack, e.protocol, e, rcvWnd, e.ops.GetV6Only(), e.NetProto)
+	e.listenCtx = newListenContext(e.stack, e.protocol, rcvWnd, e.ops.GetV6Only(), e.NetProto)
 
 	return nil
 }
@@ -3009,6 +3038,7 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	e.boundPortFlags = e.portFlags
 	e.boundAddr = addr.Addr
 	e.boundNetProtos = netProtos
+	e.fixedBindPort = addr.Port != 0
 	// TODO(gvisor.dev/issue/3691): Add test to verify boundNICID is correct.
 	e.boundNICID = nic
 	e.isPortReserved = true
@@ -3127,7 +3157,7 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 			lEP.stats.FailedConnectionAttempts.Increment()
 		}
 		e.stack.Stats().TCP.FailedConnectionAttempts.Increment()
-		e.cleanupLocked()
+		e.cleanupFailedOpenLocked()
 		e.hardError = err
 		e.setEndpointState(StateError)
 		e.mu.Unlock()
@@ -3325,9 +3355,8 @@ func (e *Endpoint) updateConnDirectionState(state connDirectionState) {
 // receiveBuffer otherwise we use the max permissible receive buffer size to
 // compute the scale.
 func (e *Endpoint) rcvWndScaleForHandshake() int {
-	bufSizeForScale := e.ops.GetReceiveBufferSize()
-
 	e.rcvQueueMu.Lock()
+	bufSizeForScale := e.ops.GetReceiveBufferSize()
 	autoTuningDisabled := e.RcvAutoParams.Disabled
 	e.rcvQueueMu.Unlock()
 	if autoTuningDisabled {

@@ -24,8 +24,6 @@ def _deps_check_impl(target, ctx):
             deps.append(dep)
 
     nodes = {}
-    if len(deps) != 0:
-        nodes[target] = deps
 
     # Keep and propagate each dep's providers.
     if hasattr(ctx.rule.attr, "deps"):
@@ -33,11 +31,26 @@ def _deps_check_impl(target, ctx):
             if DepsInfo in dep:
                 nodes.update(dep[DepsInfo].nodes)
 
+    # Follow wrapper rules that delegate to an underlying binary via
+    # `actual_binary`. Attributes with outgoing Starlark transitions are
+    # exposed as a list of Targets even for `attr.label`.
+    if hasattr(ctx.rule.attr, "actual_binary"):
+        actual_binary = ctx.rule.attr.actual_binary
+        actual_binaries = actual_binary if type(actual_binary) == "list" else [actual_binary]
+        for dep in actual_binaries:
+            if type(dep) == "Target" and DepsInfo in dep:
+                original = dep[DepsInfo]
+                nodes.update(original.nodes)
+                deps.extend(original.direct)
+
+    if len(deps) != 0:
+        nodes[target] = deps
+
     return [DepsInfo(direct = deps, nodes = nodes)]
 
 _deps_check = aspect(
     implementation = _deps_check_impl,
-    attr_aspects = ["deps", "target"],
+    attr_aspects = ["deps", "target", "actual_binary"],
 )
 
 def _workspace_of(label):
@@ -132,37 +145,48 @@ def _deps_test_impl(ctx):
         lines.extend(["\t%s" % dep.label for dep in deps])
     return [AnalysisTestResultInfo(success = False, message = "\n".join(lines))]
 
-# Checks that targets only depend on an allowlist of other targets. Targets can
-# be specified directly, or prefixes can be used to allow entire packages or
-# directory trees.
-#
-# This recursively checks the "deps" attribute of each target, dependencies
-# expressed other ways are not checked. For example, protobuf targets pull in
-# protobuf code, but aren't analyzed by deps_test.
-deps_test = rule(
-    implementation = _deps_test_impl,
-    attrs = {
-        "targets": attr.label_list(
-            doc = "The targets to check the transitive dependencies of.",
-            aspects = [_deps_check],
-        ),
-        "allowed": attr.label_list(
-            doc = "The allowed dependency targets.",
-        ),
-        "allowed_prefixes": attr.string_list(
-            doc = "Any packages beginning with these prefixes are allowed.",
-        ),
-        "denied_prefixes": attr.string_list(
-            doc = "Packages beginning with these prefixes are not allowed, " +
-                  "even if covered by allowed_prefixes. Targets listed in " +
-                  "allowed are still allowed.",
-        ),
-        "definitely_not_allowed_prefixes": attr.string_list(
-            doc = "Packages beginning with these prefixes must not be " +
-                  "covered by allowed or allowed_prefixes. Makes " +
-                  "'never add these' possible to be defined explicitly in " +
-                  "the BUILD file.",
-        ),
-    },
-    analysis_test = True,
-)
+def deps_test_rule(targets_cfg = None):
+    """Creates an analysis test that checks a dependency allowlist.
+
+    Allow specific targets or use prefixes for packages and directory trees.
+
+    This recursively checks the "deps" attribute of each target, dependencies
+    expressed other ways are not checked. For example, protobuf targets pull in
+    protobuf code, but aren't analyzed by deps_test.
+
+    Args:
+        targets_cfg: Optional configuration transition on the checked targets.
+
+    Returns:
+        The dependency analysis test rule.
+    """
+    return rule(
+        implementation = _deps_test_impl,
+        attrs = {
+            "targets": attr.label_list(
+                doc = "The targets to check the transitive dependencies of.",
+                aspects = [_deps_check],
+                cfg = targets_cfg,
+            ),
+            "allowed": attr.label_list(
+                doc = "The allowed dependency targets.",
+            ),
+            "allowed_prefixes": attr.string_list(
+                doc = "Any packages beginning with these prefixes are allowed.",
+            ),
+            "denied_prefixes": attr.string_list(
+                doc = "Packages beginning with these prefixes are not allowed, " +
+                      "even if covered by allowed_prefixes. Targets listed in " +
+                      "allowed are still allowed.",
+            ),
+            "definitely_not_allowed_prefixes": attr.string_list(
+                doc = "Packages beginning with these prefixes must not be " +
+                      "covered by allowed or allowed_prefixes. Makes " +
+                      "'never add these' possible to be defined explicitly in " +
+                      "the BUILD file.",
+            ),
+        },
+        analysis_test = True,
+    )
+
+deps_test = deps_test_rule()

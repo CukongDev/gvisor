@@ -705,8 +705,8 @@ func TestGetNetworkConfig(t *testing.T) {
 				t.Fatalf("network config loopback links: got %d, want %d", got, want)
 			}
 			want := []netip.Prefix{
-				netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
-				netip.PrefixFrom(netip.IPv6Loopback(), 128),
+				netip.MustParsePrefix("127.0.0.1/8"),
+				netip.MustParsePrefix("::1/128"),
 			}
 			if got := networkArgs.LoopbackLinks[0].Addresses; !slices.Equal(got, want) {
 				t.Errorf("network config loopback addresses: got %v, want %v", got, want)
@@ -5069,6 +5069,39 @@ func TestProfile(t *testing.T) {
 	}
 }
 
+// TestGCTrace checks that --gctrace writes Sentry GC trace lines to
+// --panic-log.
+func TestGCTrace(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("/bin/bash", "-c", "true")
+	conf := testutil.TestConfig(t)
+	conf.GCTrace = 1
+	conf.PanicLog = filepath.Join(t.TempDir(), "panic.log")
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("SetupContainer() failed: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+		Attached:  true,
+	}
+	if _, err := Run(conf, args); err != nil {
+		t.Fatalf("Run() failed: %v", err)
+	}
+
+	got, err := os.ReadFile(conf.PanicLog)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", conf.PanicLog, err)
+	}
+	if !strings.Contains(string(got), "gc 1 @") {
+		t.Errorf("os.ReadFile(%q) missing initial gc 1 trace line:\n%s", conf.PanicLog, got)
+	}
+}
+
 // TestProfileLive checks that live CPU and Heap profiling on a running sandbox.
 func TestProfileLive(t *testing.T) {
 	spec, conf := sleepSpecConf(t)
@@ -7662,5 +7695,21 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		if got := c.GoferMountConfs[i].SuppressDirectFS; got != w {
 			t.Errorf("GoferMountConfs[%d].SuppressDirectFS = %t, want %t", i, got, w)
 		}
+	}
+}
+
+// TestSubcontainerCgroupIgnored checks that --ignore-cgroups skips the
+// subcontainer cgroup.
+func TestSubcontainerCgroupIgnored(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("true")
+	spec.Annotations = map[string]string{
+		specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer,
+		specutils.ContainerdSandboxIDAnnotation:     "sandbox",
+	}
+	spec.Linux = &specs.Linux{CgroupsPath: "/" + testutil.RandomID("ignored")}
+	c := &Container{ID: "sub"}
+	cg, err := c.setupCgroupForSubcontainer(&config.Config{IgnoreCgroups: true}, spec)
+	if cg != nil || err != nil {
+		t.Errorf("setupCgroupForSubcontainer with --ignore-cgroups: got (%v, %v), want (nil, nil)", cg, err)
 	}
 }

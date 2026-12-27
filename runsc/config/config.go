@@ -334,6 +334,9 @@ type Config struct {
 	// for the duration of the container execution.
 	TraceFile string `flag:"trace"`
 
+	// GCTrace sets GODEBUG=gctrace=<N> for the sandbox process when > 0.
+	GCTrace int `flag:"gctrace"`
+
 	// NumNetworkChannels controls the number of AF_PACKET sockets that map
 	// to the same underlying network device. This allows netstack to better
 	// scale for high throughput use cases.
@@ -372,6 +375,9 @@ type Config struct {
 
 	// Don't configure cgroups.
 	IgnoreCgroups bool `flag:"ignore-cgroups"`
+
+	// DeviceCgroup controls host device confinement in the sandbox cgroup.
+	DeviceCgroup DeviceCgroupPolicy `flag:"device-cgroup"`
 
 	// InSandboxCgroup indicates the cgroup setup inside the sandbox.
 	InSandboxCgroup InSandboxCgroupType `flag:"in-sandbox-cgroup"`
@@ -709,6 +715,9 @@ func (c *Config) Validate() error {
 	if c.ProfileMutex != "" && !c.ProfileEnable {
 		return fmt.Errorf("profile-mutex flag requires enabling profiling with profile flag")
 	}
+	if c.GCTrace < 0 || c.GCTrace > math.MaxInt32 {
+		return fmt.Errorf("gctrace must be in [0, %d], got: %d", math.MaxInt32, c.GCTrace)
+	}
 	if c.FSGoferHostUDS && c.HostUDS != HostUDSNone {
 		// Deprecated flag was used together with flag that replaced it.
 		return fmt.Errorf("fsgofer-host-uds has been replaced with host-uds flag")
@@ -1018,6 +1027,55 @@ func (n *GoferNetworkNamespace) Get() any {
 // String implements flag.Value.
 func (n GoferNetworkNamespace) String() string {
 	return string(n)
+}
+
+// DeviceCgroupPolicy controls how runsc applies the sandbox's host device rules.
+type DeviceCgroupPolicy int
+
+const (
+	// DeviceCgroupEnforce requires the rules to be installed.
+	DeviceCgroupEnforce DeviceCgroupPolicy = iota
+	// DeviceCgroupBestEffort attempts to install the rules and warns on failure.
+	DeviceCgroupBestEffort
+	// DeviceCgroupSkip skips installing the rules.
+	DeviceCgroupSkip
+)
+
+// Set implements flag.Value.
+func (p *DeviceCgroupPolicy) Set(v string) error {
+	switch v {
+	case "enforce":
+		*p = DeviceCgroupEnforce
+	case "best-effort":
+		*p = DeviceCgroupBestEffort
+	case "skip":
+		*p = DeviceCgroupSkip
+	default:
+		return fmt.Errorf("invalid device cgroup policy %q", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to a copy of p.
+func (p DeviceCgroupPolicy) Ptr() *DeviceCgroupPolicy {
+	return &p
+}
+
+// Get implements flag.Getter.
+func (p *DeviceCgroupPolicy) Get() any { return *p }
+
+// String implements flag.Value.
+func (p DeviceCgroupPolicy) String() string {
+	switch p {
+	case DeviceCgroupEnforce:
+		return "enforce"
+	case DeviceCgroupBestEffort:
+		return "best-effort"
+	case DeviceCgroupSkip:
+		return "skip"
+	default:
+		panic(fmt.Sprintf("invalid device cgroup policy %d", p))
+	}
 }
 
 // InSandboxCgroupType tells which cgroup setup to use inside the sandbox.
